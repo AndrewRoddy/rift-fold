@@ -14,18 +14,31 @@
 -- indented more, it's the fold the cursor is inside. A closing line like
 -- `}`, `)`, `end` or `</tag>` at the same indent as the first line gets
 -- folded too.
-local M = {}
--- rift-conform looks for this to skip buffers with closed folds.
-package.loaded["rift-fold"] = M
+local M = {
+  name = "rift-fold",
+  version = "0.2.0",
+  api_level = 1,
+  options = {
+    text = { type = "string", default = "  ··· %d lines", desc = "Shown after a closed fold's first line; %d is how many lines it hides" },
+    style = { type = "table", default = { fg = "#928374", italic = true }, desc = "Style of that text" },
+    keys = { type = "boolean", default = true, desc = "Map zc zo za zR zM" },
+  },
+}
 
 local KIND = "fold.closed"
+local NS = "rift-fold"
 
-local opts = {
-  -- Shown after a closed fold's first line. %d is how many lines it hides.
-  text = "  ··· %d lines",
-  style = { fg = "#928374", italic = true },
-  keys = true,
-}
+local opts = { text = "  ··· %d lines", style = { fg = "#928374", italic = true } }
+
+local function cur_buf() return rift.buf() end
+local function cursor()
+  local c = rift.win():cursor()
+  return c.row, c.col
+end
+local function set_cursor(row, col)
+  local line = rift.buf():line(row)
+  rift.win():set_cursor({ row = row, col = math.min(col, math.max(#line - 1, 0)) })
+end
 
 -- The closed folds in each buffer, by the id of the annotation that marks
 -- them: folds[buf][id] = { lines = the hidden lines, seen = ... }.
@@ -39,7 +52,7 @@ end
 local function is_blank(line) return line:match("^%s*$") ~= nil end
 
 local function indent_of(line)
-  local tw = rift.get_tab_width() or 4
+  local tw = rift.buf():opt("tabwidth") or 4
   local n = 0
   for c in line:gmatch(".") do
     if c == " " then n = n + 1
@@ -56,25 +69,9 @@ local function is_closer(line)
     or s:match("^</[%w%-%.:_]+>$") ~= nil
 end
 
--- Where each line starts, as a byte offset, since annotations are placed
--- by byte.
-local function line_starts(lines)
-  local starts, off = {}, 0
-  for i, l in ipairs(lines) do
-    starts[i] = off
-    off = off + #l + 1
-  end
-  return starts
-end
-
--- Which line byte offset `off` is on.
-local function line_at(starts, lines, off)
-  local lo, hi = 1, #lines
-  while lo < hi do
-    local mid = (lo + hi + 1) // 2
-    if starts[mid] <= off then lo = mid else hi = mid - 1 end
-  end
-  return lo
+-- The annotation marking fold `id` in `buf`, or nil.
+local function annotation(buf, id)
+  return buf:annotations({ id = id })[1]
 end
 
 -- Which line a fold's lines go back in front of. A fold's annotation sits at
@@ -82,24 +79,24 @@ end
 -- line was deleted, the annotation moves to the start of the next line and
 -- the lines go back in front of that one. (A fold's first line is never
 -- blank, so the annotation is only at the start of a line if that happened.)
-local function insert_line(starts, lines, off)
-  local row = line_at(starts, lines, off)
-  if off == starts[row] then
-    return row, nil
+local function insert_line(pos)
+  if pos.col == 0 then
+    return pos.row, nil
   end
-  return row + 1, row
+  return pos.row + 1, pos.row
 end
 
 -- The current buffer's closed folds, bottom one first. `L` is the line they
 -- go back in front of, and `header` is their first line.
-local function closed_folds(lines, starts)
+local function closed_folds()
   local list = {}
-  local recs = folds[rift.current_buf()]
+  local buf = cur_buf()
+  local recs = folds[buf.id]
   if not recs then return list end
   for id, rec in pairs(recs) do
-    local a = rift.annotations.get(id)
-    if a then
-      local L, header = insert_line(starts, lines, a.start)
+    local a = annotation(buf, id)
+    if a and a.pos then
+      local L, header = insert_line(a.pos)
       list[#list + 1] = { id = id, rec = rec, L = L, header = header }
     end
   end
@@ -108,25 +105,24 @@ local function closed_folds(lines, starts)
 end
 
 local function drop(buf, id)
-  rift.annotations.remove(id)
-  if folds[buf] then folds[buf][id] = nil end
+  pcall(function() buf:unannotate({ id = id }) end)
+  if folds[buf.id] then folds[buf.id][id] = nil end
 end
 
 -- Forget folds that aren't there any more. Pressing `u` after closing a
 -- fold puts its lines back, and reloading the file can drop an annotation.
 local function validate()
-  local buf = rift.current_buf()
-  local recs = folds[buf]
+  local buf = cur_buf()
+  local recs = folds[buf.id]
   if not recs or next(recs) == nil then return end
-  local lines = rift.get_lines(1, -1)
-  local starts = line_starts(lines)
+  local lines = buf:lines()
   for id, rec in pairs(recs) do
-    local a = rift.annotations.get(id)
-    if not a then
+    local a = annotation(buf, id)
+    if not a or not a.pos then
       if rec.seen then recs[id] = nil end
     else
       rec.seen = true
-      local L = insert_line(starts, lines, a.start)
+      local L = insert_line(a.pos)
       local same = L + #rec.lines - 1 <= #lines
       for i = 1, #rec.lines do
         if not same or lines[L + i - 1] ~= rec.lines[i] then same = false; break end
@@ -136,30 +132,14 @@ local function validate()
   end
 end
 
--- Make several edits one undo step. rift groups edits made in Insert mode.
-local function grouped(fn)
-  local wrap = rift.get_mode() == "normal"
-  if wrap then rift.exec_action("mode:insert") end
-  fn()
-  if wrap then rift.exec_action("mode:normal") end
-end
-
--- Put the `stored` lines back in front of line L.
+-- Put the `stored` lines back in front of line L. (A plugin's edits in one
+-- go are one undo step.)
 local function put_back(lines, L, stored)
-  local n = #lines
-  if L <= n and not (L == n and lines[L] == "") then
-    rift.set_cursor(L, 0)
-    rift.insert(table.concat(stored, "\n") .. "\n")
-  elseif L == n then
-    -- The cursor can't go on the empty line after the file's last newline,
-    -- so add them at the end instead. append_lines doesn't add a newline.
-    local out = { table.unpack(stored) }
-    out[#out + 1] = ""
-    rift.append_lines(out)
+  local buf = cur_buf()
+  if L <= #lines then
+    buf:set_lines(L, L - 1, stored)
   else
-    local out = { "" }
-    for _, l in ipairs(stored) do out[#out + 1] = l end
-    rift.append_lines(out)
+    buf:append(stored)
   end
 end
 
@@ -205,8 +185,8 @@ end
 
 -- Close fold b. Any closed folds inside it (from `closed`) become part of
 -- it, so opening b shows everything again.
-local function close_block(lines, starts, b, closed)
-  local buf = rift.current_buf()
+local function close_block(lines, b, closed)
+  local buf = cur_buf()
   local stored = {}
   for i = b.s + 1, b.e do
     for _, f in ipairs(closed) do
@@ -225,21 +205,22 @@ local function close_block(lines, starts, b, closed)
   end
 
   if b.e < #lines then
-    rift.replace_lines(b.s + 1, b.e, {})
+    buf:set_lines(b.s + 1, b.e, {})
   else
     -- The fold goes to the end of a file with no newline at the end, so
     -- take the newline after its first line too.
-    rift.replace_lines(b.s, b.e, { lines[b.s] })
+    buf:set_lines(b.s, b.e, { lines[b.s] })
   end
 
-  local id = rift.annotations.add{
+  local id = buf:annotate({
+    ns = NS,
     kind = KIND,
-    point = starts[b.s] + #lines[b.s],
+    pos = { row = b.s, col = #lines[b.s] },
     stickiness = "persist",
     adornment = { text = string.format(opts.text, #stored), placement = "trailing",
                   style = opts.style },
-  }
-  buf_folds(buf)[id] = { lines = stored, seen = false }
+  })
+  buf_folds(buf.id)[id] = { lines = stored, seen = false }
 end
 
 local function fold_on(closed, row)
@@ -249,98 +230,92 @@ local function fold_on(closed, row)
 end
 
 local function context()
-  if rift.buf_kind() ~= "file" then return nil end
+  if cur_buf():info().kind ~= "file" then return nil end
   validate()
-  local lines = rift.get_lines(1, -1)
-  local starts = line_starts(lines)
-  return lines, starts, closed_folds(lines, starts)
+  local lines = cur_buf():lines()
+  return lines, closed_folds()
 end
 
 function M.close()
-  local lines, starts, closed = context()
+  local lines, closed = context()
   if not lines then return end
-  local row, col = rift.get_cursor()
+  local row, col = cursor()
   local b = block_at(lines, row)
   if not b then return end
-  grouped(function() close_block(lines, starts, b, closed) end)
-  rift.set_cursor(b.s, col)
+  close_block(lines, b, closed)
+  set_cursor(b.s, col)
 end
 
 function M.open()
-  local lines, _, closed = context()
+  local lines, closed = context()
   if not lines then return end
-  local row, col = rift.get_cursor()
+  local row, col = cursor()
   local f = fold_on(closed, row)
   if not f then return end
-  grouped(function() put_back(lines, f.L, f.rec.lines) end)
-  drop(rift.current_buf(), f.id)
-  rift.set_cursor(row, col)
+  put_back(lines, f.L, f.rec.lines)
+  drop(cur_buf(), f.id)
+  set_cursor(row, col)
 end
 
 function M.toggle()
-  local lines, _, closed = context()
+  local lines, closed = context()
   if not lines then return end
-  local row = rift.get_cursor()
+  local row = cursor()
   if fold_on(closed, row) then M.open() else M.close() end
 end
 
 function M.open_all()
-  local lines, _, closed = context()
+  local lines, closed = context()
   if not lines or #closed == 0 then return end
-  local row, col = rift.get_cursor()
-  local buf = rift.current_buf()
+  local row, col = cursor()
+  local buf = cur_buf()
   -- Bottom to top, so the line numbers above don't change.
-  grouped(function()
-    for _, f in ipairs(closed) do put_back(lines, f.L, f.rec.lines) end
-  end)
+  for _, f in ipairs(closed) do put_back(lines, f.L, f.rec.lines) end
   -- Keep the cursor on the same text.
   for _, f in ipairs(closed) do
     if f.L <= row then row = row + #f.rec.lines end
     drop(buf, f.id)
   end
-  rift.set_cursor(row, col)
+  set_cursor(row, col)
 end
 
 function M.close_all()
-  local lines, starts, closed = context()
+  local lines, closed = context()
   if not lines then return end
-  local row, col = rift.get_cursor()
+  local row, col = cursor()
   local blocks, r = {}, 1
   while r <= #lines do
     local b = block_from(lines, r)
     if b then blocks[#blocks + 1] = b; r = b.e + 1 else r = r + 1 end
   end
   if #blocks == 0 then return end
-  grouped(function()
-    for i = #blocks, 1, -1 do close_block(lines, starts, blocks[i], closed) end
-  end)
+  for i = #blocks, 1, -1 do close_block(lines, blocks[i], closed) end
   for i = #blocks, 1, -1 do
     local b = blocks[i]
     if row > b.e then row = row - (b.e - b.s)
     elseif row > b.s then row = b.s end
   end
-  rift.set_cursor(row, col)
+  set_cursor(row, col)
 end
 
+-- `buf` is a Buf handle or a buffer id; the current buffer if nil.
 function M.has_folds(buf)
-  local recs = folds[buf or rift.current_buf()]
+  local id = buf == nil and cur_buf().id or (type(buf) == "number" and buf or buf.id)
+  local recs = folds[id]
   return recs ~= nil and next(recs) ~= nil
 end
 
 -- rift just saved the folded buffer, so put the hidden lines back into the
 -- file.
 local function restore_file(ev)
-  if not M.has_folds(ev.buf) or rift.current_buf() ~= ev.buf or not ev.path then return end
-  local lines = rift.get_lines(1, -1)
-  local closed = closed_folds(lines, line_starts(lines))
+  if not M.has_folds(ev.buf) or cur_buf().id ~= ev.buf.id or not ev.path then return end
+  local closed = closed_folds()
   if #closed == 0 then return end
 
-  local f = io.open(ev.path, "rb")
-  if not f then return end
-  local data = f:read("a")
-  f:close()
+  local data = rift.fs.read(ev.path)
+  if not data then return end
 
-  local crlf = rift.get_line_ending() == "crlf"
+  local crlf = ev.buf:info().line_ending == "crlf"
   local parts, pos = {}, 1
   while true do
     local nl = data:find("\n", pos, true)
@@ -358,46 +333,34 @@ local function restore_file(ev)
     end
   end
 
-  f = io.open(ev.path, "wb")
-  if not f then
-    rift.notify("error", "rift-fold: couldn't write folded lines back to " .. ev.path)
-    return
+  local ok, err = rift.fs.write(ev.path, table.concat(parts, crlf and "\r\n" or "\n"))
+  if not ok then
+    rift.notify("rift-fold: couldn't write folded lines back to " .. ev.path .. ": " .. tostring(err), "error")
   end
-  f:write(table.concat(parts, crlf and "\r\n" or "\n"))
-  f:close()
 end
 
--- Maps go through `:lua` because that's when rift updates the cursor and
--- lines that plugins see. Mapping `editor:run:FoldClose` directly would see
--- the cursor from before the last motion. _rift_commands holds the commands
--- plugins have registered.
-local function map(mode, keys, name)
-  rift.map(mode, keys, string.format("editor:run:lua _rift_commands[%q].fn({})", name))
-end
+function M.setup(o)
+  opts = o
 
-function M.setup(user_opts)
-  for k, v in pairs(user_opts or {}) do opts[k] = v end
-
-  rift.register_command("FoldClose", M.close, "Close the fold under the cursor")
-  rift.register_command("FoldOpen", M.open, "Open the fold under the cursor")
-  rift.register_command("FoldToggle", M.toggle, "Toggle the fold under the cursor")
-  rift.register_command("FoldOpenAll", M.open_all, "Open every fold")
-  rift.register_command("FoldCloseAll", M.close_all, "Close every top-level block")
+  local function cmd(name, fn, desc) rift.cmd.register(name, fn, { desc = desc }) end
+  cmd("FoldClose", M.close, "Close the fold under the cursor")
+  cmd("FoldOpen", M.open, "Open the fold under the cursor")
+  cmd("FoldToggle", M.toggle, "Toggle the fold under the cursor")
+  cmd("FoldOpenAll", M.open_all, "Open every fold")
+  cmd("FoldCloseAll", M.close_all, "Close every top-level block")
 
   if opts.keys then
-    map("n", "zc", "FoldClose")
-    map("n", "zo", "FoldOpen")
-    map("n", "za", "FoldToggle")
-    map("n", "zR", "FoldOpenAll")
-    map("n", "zM", "FoldCloseAll")
+    rift.map.set("n", "zc", M.close, { desc = "Close the fold under the cursor" })
+    rift.map.set("n", "zo", M.open, { desc = "Open the fold under the cursor" })
+    rift.map.set("n", "za", M.toggle, { desc = "Toggle the fold under the cursor" })
+    rift.map.set("n", "zR", M.open_all, { desc = "Open every fold" })
+    rift.map.set("n", "zM", M.close_all, { desc = "Close every top-level block" })
   end
 
-  if M._registered then return end
-  M._registered = true
-  rift.on("BufSavePost", restore_file)
-  rift.on("TextChangedCoarse", validate)
-  rift.on("CursorHold", validate)
-  rift.on("BufClose", function(ev) folds[ev.buf] = nil end)
+  rift.event.on("BufSavePost", restore_file)
+  rift.event.on("TextChanged", validate)
+  rift.event.on("CursorHold", validate)
+  rift.event.on("BufClose", function(ev) folds[ev.id] = nil end)
 end
 
 return M
