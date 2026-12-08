@@ -39,7 +39,7 @@ and keeps them in the plugin. Opening the fold puts them back. So:
 - Folds last until rift closes the buffer; they aren't remembered between
   sessions.
 - Search, `:s` and other plugins only see what's in the buffer, so they
-  don't see inside closed folds. `rift-conform` won't format a buffer with
+  don't see inside closed folds. `rift-formatter` won't format a buffer with
   closed folds (it warns and skips); `zR` first.
 
 ## Options
